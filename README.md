@@ -15,8 +15,11 @@ Terminal), reusing the connection LNbits already has to its funding source.
   either the `LndWallet` (gRPC) or `LndRestWallet` (REST) backend. Other
   funding sources are not supported.
 - A litd **super macaroon** configured as the funding source macaroon, so
-  the same credentials can call both lnd and Loop. Encrypted macaroons are
-  not supported.
+  the same credentials can call both lnd and Loop. One baked with
+  `litcli bakesupermacaroon` works, but it grants every permission of every
+  daemon in litd. To grant only what LNbits and this extension need, see
+  [Restricting the macaroon](#restricting-the-macaroon). Encrypted macaroons
+  are not supported.
 - For REST: `enablerest=true` in litd. litd doesn't serve REST routes for
   daemons running in remote mode.
 
@@ -27,6 +30,89 @@ macaroon LNbits loaded from its `.env` or admin UI.
 
 Put this repository in your LNbits extensions directory as `loop`, then
 enable the extension from the LNbits admin UI and restart LNbits if needed.
+
+## Restricting the macaroon
+
+A macaroon from `litcli bakesupermacaroon` lets LNbits do anything litd can:
+spend on-chain funds, open and close channels, create Lightning Node Connect
+sessions, use Pool and Taproot Assets. Anyone who compromises LNbits, or any
+extension installed in it, gets all of that too.
+
+litd accepts any lnd macaroon whose root key id starts with `0xFFEEDDCC` as a
+super macaroon, and checks on every call that it holds the permissions the
+call needs. `litcli bakesupermacaroon` can't limit its permissions, but
+`lncli bakemacaroon` can:
+
+| Permission | Used for |
+| --- | --- |
+| `invoices:read` | Watching and looking up invoices |
+| `invoices:write` | Creating invoices and hold invoices (`LookupInvoiceV2` needs it too) |
+| `offchain:read` | Channel balance, payment status, listing payments, decoding invoices |
+| `offchain:write` | Paying invoices |
+| `info:read` | `GetInfo`. LNbits' funding source doesn't call it; drop it if nothing else needs it |
+| `uri:/looprpc.SwapClient/...` | The six Loop calls this extension makes, and nothing else |
+
+Loop's calls are granted one by one because the entity permissions LoopOut
+needs (`loop:out` and `swap:execute`) also allow `SweepHtlc`, which can spend
+any swap's HTLC to an address of the caller's choice.
+
+1. Choose a root key id with the super macaroon prefix. Keep it: you need it
+   to revoke the macaroon. (Bash's `$(( ))` can't hold this number;
+   `printf '%u'` can.)
+
+   ```bash
+   ROOT_KEY_ID=$(printf '%u' "0xffeeddcc$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')")
+   echo "$ROOT_KEY_ID"
+   ```
+
+2. Bake the macaroon on the node, with `lncli` connected to lnd as usual
+   (it needs lnd's admin macaroon). `--allow_external_permissions` lets lnd
+   accept Loop's method names, which it doesn't know, so it also won't catch
+   a typo in them: check the result in the next step.
+
+   ```bash
+   lncli bakemacaroon \
+     --root_key_id "$ROOT_KEY_ID" \
+     --allow_external_permissions \
+     --save_to ~/lnbits.macaroon \
+     info:read invoices:read invoices:write offchain:read offchain:write \
+     uri:/looprpc.SwapClient/LoopOutTerms \
+     uri:/looprpc.SwapClient/LoopOutQuote \
+     uri:/looprpc.SwapClient/LoopOut \
+     uri:/looprpc.SwapClient/ListSwaps \
+     uri:/looprpc.SwapClient/SwapInfo \
+     uri:/looprpc.SwapClient/GetInfo
+   ```
+
+   Keep the `.macaroon` extension: that's how LNbits tells a file path from
+   a hex macaroon.
+
+3. Check it. `lncli printmacaroon --macaroon_file ~/lnbits.macaroon` lists
+   its permissions. Then try it through litd (default port and certificate
+   shown; adjust them to your setup):
+
+   ```bash
+   L="--rpcserver=localhost:8443 --tlscertpath=$HOME/.lit/tls.cert --macaroonpath=$HOME/lnbits.macaroon"
+   loop $L getinfo              # works
+   loop $L listswaps            # works
+   lncli $L walletbalance       # refused: no on-chain access
+   loop $L listreservations     # refused: not one of the six Loop calls
+   litcli $L sessions list      # refused: no litd sessions
+   ```
+
+4. Set the funding source macaroon in LNbits (`LND_GRPC_MACAROON` or
+   `LND_REST_MACAROON`, or the admin UI) to the file's path or its hex, and
+   restart LNbits. In **Loop**, check that the amount limits show, a quote
+   works, and the admin **Get info** card loads.
+
+To revoke the macaroon, run `lncli deletemacaroonid "$ROOT_KEY_ID"`. With its
+own root key id, that revokes only this macaroon.
+
+LNbits can still pay invoices from the node's channels and start Loop Outs
+with this macaroon, as any funding source must. It can't touch on-chain
+funds, manage channels, bake macaroons, create sessions or accounts in litd,
+or use Pool, Taproot Assets, Loop In or autoloop settings. LNbits' node
+manager, if you use it, needs more permissions and won't work with it.
 
 ## Using it
 
@@ -130,6 +216,10 @@ compiled into the descriptor set `loop_grpc_files/loop.desc`, which is loaded
 into a private descriptor pool so it can't clash with the lnd protos LNbits
 core registers. After changing `loop.proto`, regenerate the descriptor with
 `loop_grpc_files/update.sh` (needs `protoc`).
+
+When the extension starts calling another RPC, add its permission to
+[Restricting the macaroon](#restricting-the-macaroon): the RPCs are listed in
+`helpers.py`.
 
 ## License
 
