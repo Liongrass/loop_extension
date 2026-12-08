@@ -93,6 +93,7 @@ LND_LIST_PAYMENTS = Rpc(
     lambda r: (
         f"/v1/payments?include_incomplete={str(r.include_incomplete).lower()}"
         f"&creation_date_start={r.creation_date_start}"
+        f"&index_offset={r.index_offset}"
         f"&max_payments={r.max_payments}"
     ),
 )

@@ -11,7 +11,7 @@ Both payments use internal_ checking_ids, so core's pending checker leaves
 them alone: loopd retries a timed out payment under the same hash, and core
 would otherwise mark it failed (releasing the user's funds) before the retry
 succeeds. Instead, this extension settles them from lnd itself: a success as
-soon as lnd reports it, a failure only once the swap is final.
+soon as lnd reports it, a failure only once loopd is done with the swap.
 
 Lifecycle of a swap:
 1. A placeholder payment reserves the worst case in the wallet, under core's
@@ -20,10 +20,10 @@ Lifecycle of a swap:
 3. The two payments are found in lnd's payment list. The placeholder becomes
    the swap payment, and the prepay is recorded next to it. No Loop RPC
    returns the prepay invoice, so it's matched by destination, amount and
-   time. If it can't be matched unambiguously, it's settled from Loop's final
-   swap costs instead.
+   time. If it can't be matched unambiguously, a stand-in is recorded and
+   settled at the end: released only if lnd has no payment that could be it.
 4. A background task follows the swap with SwapInfo and settles both payments
-   with lnd (failures only once the swap is final).
+   with lnd (failures only once the swap is final, see _is_final).
 """
 
 import asyncio
@@ -88,6 +88,23 @@ FIND_PAYMENTS_INTERVAL = 2
 # How long a swap whose LoopOut got no answer may stay unresolved before the
 # reservation is released, if loopd doesn't know the swap's label.
 UNKNOWN_SWAP_TIMEOUT = 10 * 60
+# Page size when listing lnd's payments.
+LIST_PAYMENTS_PAGE = 1000
+# loopd reports every failure as FAILED, but keeps working on two of them: a
+# temporary failure (any unexpected error; the swap resumes after a restart)
+# and an HTLC with the wrong amount (see IsPending in loopdb). Only these
+# failure reasons mean loopd is done with the swap.
+FINAL_FAILURE_REASONS = frozenset(
+    {
+        "FAILURE_REASON_OFFCHAIN",
+        "FAILURE_REASON_TIMEOUT",
+        "FAILURE_REASON_SWEEP_TIMEOUT",
+        "FAILURE_REASON_INSUFFICIENT_VALUE",
+        "FAILURE_REASON_ABANDONED",
+        "FAILURE_REASON_INSUFFICIENT_CONFIRMED_BALANCE",
+        "FAILURE_REASON_INCORRECT_HTLC_AMT_SWEPT",
+    }
+)
 
 # Starting swaps one at a time keeps the prepay match unambiguous. The
 # background sync takes it too, so it never races a swap being started.
@@ -321,11 +338,29 @@ async def start_loop_out(wallet: Wallet, data: CreateLoopOut) -> LoopSwap:
 
 
 async def _list_new_payments(since: int) -> list:
-    request = lightning_pb2.ListPaymentsRequest(
-        include_incomplete=True, creation_date_start=since, max_payments=1000
-    )
-    response = await litd_call(LND_LIST_PAYMENTS, request)
-    return list(response.payments)
+    """All of lnd's payments created since the given time, over every page."""
+    payments: list = []
+    offset = 0
+    while True:
+        request = lightning_pb2.ListPaymentsRequest(
+            include_incomplete=True,
+            creation_date_start=since,
+            index_offset=offset,
+            max_payments=LIST_PAYMENTS_PAGE,
+        )
+        response = await litd_call(LND_LIST_PAYMENTS, request)
+        payments.extend(response.payments)
+        if (
+            len(response.payments) < LIST_PAYMENTS_PAGE
+            or response.last_index_offset <= offset
+        ):
+            return payments
+        offset = response.last_index_offset
+
+
+def _created_since(swap: LoopSwap) -> int:
+    # lnd's creation_date_start is in seconds; leave a little slack.
+    return int(swap.created_at.timestamp()) - 5
 
 
 async def _is_prepay_candidate(swap: LoopSwap, payment) -> bool:
@@ -340,6 +375,20 @@ async def _is_prepay_candidate(swap: LoopSwap, payment) -> bool:
     # Payments LNbits knows about (its own, or other swaps' prepays) aren't
     # this swap's prepay. This matches on payment_hash too.
     return not await get_standalone_payment(payment.payment_hash)
+
+
+async def _possible_prepays(swap: LoopSwap, payments: list) -> list:
+    """
+    The payments that could be this swap's unmatched prepay and weren't
+    failed. Other swaps' prepays to the same server (autoloop, the loop CLI,
+    unmatched LNbits prepays) can't be told apart from it, so they count too.
+    """
+    return [
+        p
+        for p in payments
+        if p.status != lightning_pb2.Payment.PaymentStatus.FAILED
+        and await _is_prepay_candidate(swap, p)
+    ]
 
 
 async def _record_payments(swap: LoopSwap, since: int, match_prepay: bool) -> None:
@@ -449,41 +498,100 @@ async def _sync_swap(swap: LoopSwap) -> None:
     assert swap.swap_hash
 
     if not swap.payments_recorded:
-        since = int(swap.created_at.timestamp()) - 5
-        await _record_payments(swap, since, match_prepay=False)
+        await _record_payments(swap, _created_since(swap), match_prepay=False)
 
     status = await litd_call(
         SWAP_INFO, SWAP_INFO.request(id=bytes.fromhex(swap.swap_hash))
     )
     swap.loop_state = _enum_name(status, "state")
-    if status.failure_reason:
-        swap.failure_reason = _enum_name(status, "failure_reason")
+    # Cleared again when loopd resumes a swap after a temporary failure.
+    swap.failure_reason = (
+        _enum_name(status, "failure_reason") if status.failure_reason else None
+    )
     swap.htlc_address = (
         status.htlc_address_p2tr or status.htlc_address_p2wsh or swap.htlc_address
     )
     swap.cost_server = status.cost_server
     swap.cost_onchain = status.cost_onchain
     swap.cost_offchain = status.cost_offchain
-    final = swap.loop_state in ("SUCCESS", "FAILED")
+    final = _is_final(swap)
     if swap.payments_recorded:
         swap.done = await _settle_payments(swap, final)
-    if final:
-        swap.status = swap.loop_state.lower()
-    if final and not swap.payments_recorded:
-        if swap.status == "failed" and not (swap.cost_server or swap.cost_offchain):
-            # Failed before loopd paid anything.
-            await _release_reservation(swap, swap.failure_reason or "FAILED")
-            return
+    if not final:
+        await update_swap(swap)
+        return
+
+    newly_final = swap.status not in ("success", "failed")
+    swap.status = swap.loop_state.lower()
+    if not swap.payments_recorded and swap.status == "failed":
+        await _settle_unrecorded(swap)
+    elif not swap.payments_recorded and newly_final:
         logger.error(
-            f"Loop Out {swap.id}: final, but its payments weren't found "
+            f"Loop Out {swap.id}: succeeded, but its payments weren't found "
             "in lnd. The reservation stays until an admin settles it."
+        )
+    elif not swap.done and newly_final:
+        # A swap payment that failed although the swap succeeded: loopd pays
+        # it again if the server asks for it.
+        logger.warning(
+            f"Loop Out {swap.id}: {swap.status}, but lnd hasn't settled its "
+            "payments. They stay pending until it does."
         )
     await update_swap(swap)
 
 
+def _is_final(swap: LoopSwap) -> bool:
+    """Whether loopd is done with the swap, from its last SwapInfo."""
+    if swap.loop_state == "SUCCESS":
+        return True
+    return (
+        swap.loop_state == "FAILED"
+        and swap.failure_reason in FINAL_FAILURE_REASONS
+    )
+
+
+async def _settle_unrecorded(swap: LoopSwap) -> None:
+    """
+    Settle a failed swap whose swap payment never showed up in lnd. loopd
+    sends the prepay at the same time, and Loop's costs can't tell whether it
+    went out (see _settle_from_costs). So the reservation is released in full
+    only if lnd has no payment that could be the prepay; otherwise the prepay
+    is charged and the rest released.
+    """
+    payments = await _list_new_payments(_created_since(swap))
+    if any(p.payment_hash == swap.swap_hash for p in payments):
+        # It just showed up: recorded on the next sync.
+        return
+    possible = await _possible_prepays(swap, payments)
+    if possible:
+        if not swap.prepay_checking_id:
+            await _record_prepay(swap, None)
+        assert swap.prepay_checking_id
+        prepay = await get_standalone_payment(swap.prepay_checking_id)
+        if prepay and prepay.pending:
+            _log_charged_prepay(swap, possible)
+            # The swap payment was never sent, so all routing fees are the
+            # prepay's.
+            await _mark_success(prepay, max(0, swap.cost_offchain) * 1000)
+    await _release_reservation(swap, swap.failure_reason or "FAILED")
+
+
+def _log_charged_prepay(swap: LoopSwap, possible: list) -> None:
+    hashes = ", ".join(p.payment_hash for p in possible)
+    logger.warning(
+        f"Loop Out {swap.id}: failed, and its prepay wasn't matched in lnd. "
+        f"It's charged because these payments could be it: {hashes}. "
+        "Refund it if none of them is."
+    )
+
+
 def _enum_name(message, field: str) -> str:
+    value = getattr(message, field)
     enum = message.DESCRIPTOR.fields_by_name[field].enum_type
-    return enum.values_by_number[getattr(message, field)].name
+    known = enum.values_by_number.get(value)
+    # A newer loopd may send values this proto doesn't have yet. An unknown
+    # failure reason doesn't count as final.
+    return known.name if known else f"UNKNOWN_{value}"
 
 
 async def _resolve_unknown(swap: LoopSwap) -> None:
@@ -499,8 +607,7 @@ async def _resolve_unknown(swap: LoopSwap) -> None:
         swap.failure_reason = None
         await update_swap(swap)
         # Other swaps may have started since, so don't guess the prepay.
-        since = int(swap.created_at.timestamp()) - 5
-        await _record_payments(swap, since, match_prepay=False)
+        await _record_payments(swap, _created_since(swap), match_prepay=False)
         return
 
     if time.time() - swap.created_at.timestamp() > UNKNOWN_SWAP_TIMEOUT:
@@ -513,7 +620,9 @@ async def _settle_payments(swap: LoopSwap, swap_final: bool) -> bool:
     Settle both payments from lnd. Successes are settled as soon as lnd has
     them: the preimage is out, nothing can undo them. Failures only once the
     swap is final, because until then loopd may retry a payment under the same
-    hash. True once the swap is final and both payments are.
+    hash. The swap payment of a swap that succeeded is never failed: the user
+    has the on-chain funds, and loopd pays the swap invoice again if the
+    server asks for it. True once the swap is final and both payments are.
     """
     assert swap.swap_hash and swap.prepay_checking_id
     swap_payment = await get_standalone_payment(swap.swap_checking_id)
@@ -522,11 +631,14 @@ async def _settle_payments(swap: LoopSwap, swap_final: bool) -> bool:
         logger.error(f"Loop Out {swap.id}: payment records missing")
         return False
 
-    swap_payment = await _settle_from_lnd(swap_payment, swap.swap_hash, swap_final)
+    swap_payment = await _settle_from_lnd(
+        swap_payment,
+        swap.swap_hash,
+        accept_failure=swap_final and swap.loop_state == "FAILED",
+    )
     if swap.prepay_hash:
         prepay = await _settle_from_lnd(prepay, swap.prepay_hash, swap_final)
     elif swap_final:
-        # Needs Loop's final costs.
         prepay = await _settle_from_costs(swap, swap_payment, prepay)
     return swap_final and not swap_payment.pending and not prepay.pending
 
@@ -549,24 +661,38 @@ async def _settle_from_lnd(
 async def _settle_from_costs(
     swap: LoopSwap, swap_payment: Payment, prepay: Payment
 ) -> Payment:
-    """Settle an unmatched prepay from Loop's final swap costs."""
+    """
+    Settle an unmatched prepay once the swap payment is settled. Loop's costs
+    can't tell whether the prepay was paid: loopd only adds it to cost_server
+    when the swap payment succeeds, and then from the prepay invoice, whether
+    or not the server took it. So the prepay is released only if lnd has no
+    payment that could be it, and charged otherwise.
+    """
     if swap_payment.pending or not prepay.pending:
         return prepay
+    payments = await _list_new_payments(_created_since(swap))
+    possible = await _possible_prepays(swap, payments)
+    if not possible:
+        prepay.status = PaymentState.FAILED
+        return await update_payment(prepay)
+
+    prepay_sat = swap.prepay_amount
     if swap_payment.success:
-        # cost_server = swap invoice + prepay - amount
-        prepay_sat = swap.cost_server + swap.amount - abs(swap_payment.amount) // 1000
+        # cost_server = swap invoice + prepay invoice - amount. After loopd
+        # pays a swap invoice again on the server's request it leaves the
+        # prepay out, so fall back to the quoted prepay.
+        invoiced = swap.cost_server + swap.amount - abs(swap_payment.amount) // 1000
+        if 0 < invoiced <= swap.prepay_amount:
+            prepay_sat = invoiced
         swap_routing_msat = abs(swap_payment.fee) - await _charged_service_fee(
             swap_payment
         )
         routing_sat = max(0, swap.cost_offchain - swap_routing_msat // 1000)
     else:
-        # A failed swap only costs the prepay, if the server took it.
-        prepay_sat = swap.cost_server
+        _log_charged_prepay(swap, possible)
+        # The swap payment failed, so all routing fees are the prepay's.
         routing_sat = max(0, swap.cost_offchain)
 
-    if prepay_sat <= 0:
-        prepay.status = PaymentState.FAILED
-        return await update_payment(prepay)
     prepay.amount = -prepay_sat * 1000
     return await _mark_success(prepay, routing_sat * 1000)
 

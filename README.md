@@ -63,11 +63,22 @@ user's wallet:
   (HTTP 409) and the user has to confirm a new quote.
 - A background task checks swaps every 30 seconds. It settles each payment
   with its actual routing fee once lnd reports it paid, and fails it only once
-  the swap has reached a final state.
+  loopd is done with the swap. A temporary failure doesn't count: loopd
+  resumes the swap after a restart.
+- The swap payment of a swap that succeeded is never failed, because the user
+  already has the on-chain funds and loopd pays the swap invoice again if the
+  server asks. It stays pending until lnd reports it paid.
+- If the prepay couldn't be matched to loopd's payment in lnd, it's charged
+  unless lnd has no payment that could be it. Other prepays to the Loop
+  server, such as autoloop's, can't be told apart from it, so when a failed
+  swap's prepay is charged this way, the log lists the candidates for an
+  admin to check.
 - On success, the LNbits service fee (if configured) is charged and credited
   to the service fee wallet, as for any other outgoing payment.
-- If a swap fails before anything was paid, the reservation is released. If
-  it fails after a payment, an error is logged for an admin to settle.
+- If a swap fails before its swap payment was sent, the reservation is
+  released, apart from the prepay if it may have been paid. If a swap
+  succeeds but its payments can't be found in lnd, an error is logged for an
+  admin to settle.
 
 The miner fee is taken out of the on-chain amount, not the wallet. The
 maximum miner fee passed to Loop is 250 times the quoted sweep fee, so a fee
