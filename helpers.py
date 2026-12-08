@@ -95,7 +95,15 @@ LND_LIST_PAYMENTS = Rpc(
         f"&creation_date_start={r.creation_date_start}"
         f"&index_offset={r.index_offset}"
         f"&max_payments={r.max_payments}"
+        f"&reversed={str(r.reversed).lower()}"
     ),
+)
+LND_DECODE_PAY_REQ = Rpc(
+    "/lnrpc.Lightning/DecodePayReq",
+    lightning_pb2.PayReqString,
+    lightning_pb2.PayReq,
+    "GET",
+    lambda r: f"/v1/payreq/{r.pay_req}",
 )
 
 

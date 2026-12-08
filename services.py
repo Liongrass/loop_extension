@@ -19,9 +19,10 @@ Lifecycle of a swap:
 2. LoopOut is called with a label that identifies the swap.
 3. The two payments are found in lnd's payment list. The placeholder becomes
    the swap payment, and the prepay is recorded next to it. No Loop RPC
-   returns the prepay invoice, so it's matched by destination, amount and
-   time. If it can't be matched unambiguously, a stand-in is recorded and
-   settled at the end: released only if lnd has no payment that could be it.
+   returns the prepay invoice, so it's matched: the one payment created after
+   LoopOut was called, for exactly the quoted prepay, to the swap server. If
+   it can't be matched unambiguously, a stand-in is recorded and settled at
+   the end: released only if lnd has no payment that could be it.
 4. A background task follows the swap with SwapInfo and settles both payments
    with lnd (failures only once the swap is final, see _is_final).
 """
@@ -62,6 +63,7 @@ from loguru import logger
 from .crud import create_swap, get_unfinished_swaps, update_swap
 from .helpers import (
     LIST_SWAPS,
+    LND_DECODE_PAY_REQ,
     LND_LIST_PAYMENTS,
     LOOP_OUT,
     LOOP_OUT_QUOTE,
@@ -316,6 +318,7 @@ async def start_loop_out(wallet: Wallet, data: CreateLoopOut) -> LoopSwap:
         await create_swap(swap)
         # lnd's creation_date_start is in seconds; leave a little slack.
         started_at = int(time.time()) - 5
+        prepay_after = await _prepay_fence(swap)
         try:
             response = await litd_call(LOOP_OUT, request, timeout=60)
         except LitdError as exc:
@@ -333,8 +336,25 @@ async def start_loop_out(wallet: Wallet, data: CreateLoopOut) -> LoopSwap:
         swap.htlc_address = response.htlc_address_p2tr or response.htlc_address_p2wsh
         swap.status = "pending"
         await update_swap(swap)
-        await _record_payments(swap, started_at, match_prepay=True)
+        await _record_payments(swap, started_at, prepay_after)
     return swap
+
+
+async def _prepay_fence(swap: LoopSwap) -> int | None:
+    """
+    The index of lnd's newest payment, taken just before LoopOut: the prepay
+    is created after it. None if lnd can't be asked, and then the prepay
+    isn't matched.
+    """
+    request = lightning_pb2.ListPaymentsRequest(
+        include_incomplete=True, reversed=True, max_payments=1
+    )
+    try:
+        response = await litd_call(LND_LIST_PAYMENTS, request)
+    except (LitdError, LitdUnreachableError) as exc:
+        logger.warning(f"Loop Out {swap.id}: could not list payments: {exc}")
+        return None
+    return max((p.payment_index for p in response.payments), default=0)
 
 
 async def _list_new_payments(since: int) -> list:
@@ -363,12 +383,16 @@ def _created_since(swap: LoopSwap) -> int:
     return int(swap.created_at.timestamp()) - 5
 
 
-async def _is_prepay_candidate(swap: LoopSwap, payment) -> bool:
+async def _could_be_prepay(swap: LoopSwap, payment) -> bool:
+    """
+    Loose test, for settling an unmatched prepay: a payment to the swap
+    server of at most the quoted prepay that LNbits doesn't know about.
+    """
     if payment.payment_hash == swap.swap_hash:
         return False
     if payment.value_sat > swap.prepay_amount:
         return False
-    # The destination is only known once lnd made an attempt.
+    # The route's last hop. A payment without an attempt was never paid.
     hops = [h.route.hops for h in payment.htlcs if h.route.hops]
     if not hops or hops[-1][-1].pub_key != swap.server_pubkey:
         return False
@@ -387,35 +411,84 @@ async def _possible_prepays(swap: LoopSwap, payments: list) -> list:
         p
         for p in payments
         if p.status != lightning_pb2.Payment.PaymentStatus.FAILED
-        and await _is_prepay_candidate(swap, p)
+        and await _could_be_prepay(swap, p)
     ]
 
 
-async def _record_payments(swap: LoopSwap, since: int, match_prepay: bool) -> None:
+async def _matching_prepays(
+    swap: LoopSwap, payments: list, after: int, destinations: dict[str, str]
+) -> list:
+    """
+    Strict test, for matching the prepay right after LoopOut: created after
+    LoopOut was called, for exactly the quoted prepay, to the swap server and
+    unknown to LNbits. The destination comes from the invoice, so loopd's
+    prepay counts as soon as lnd has it, before any attempt. destinations
+    caches it by payment hash.
+    """
+    matches = []
+    for p in payments:
+        if (
+            p.payment_index <= after
+            or p.payment_hash == swap.swap_hash
+            or p.value_sat != swap.prepay_amount
+            or not p.payment_request
+        ):
+            continue
+        if p.payment_hash not in destinations:
+            decoded = await litd_call(
+                LND_DECODE_PAY_REQ,
+                lightning_pb2.PayReqString(pay_req=p.payment_request),
+            )
+            destinations[p.payment_hash] = decoded.destination
+        if destinations[p.payment_hash] != swap.server_pubkey:
+            continue
+        if await get_standalone_payment(p.payment_hash):
+            continue
+        matches.append(p)
+    return matches
+
+
+async def _record_payments(
+    swap: LoopSwap, since: int, prepay_after: int | None
+) -> None:
     """
     Turn the placeholder into the two payments loopd made. Only call with
-    _swap_lock held. match_prepay is only safe right after LoopOut, while no
-    other swap can have started.
+    _swap_lock held. The prepay is only matched right after LoopOut, while no
+    other LNbits swap can have started: prepay_after is _prepay_fence's
+    index. Otherwise, or if it can't be matched, a stand-in is recorded.
     """
     assert swap.swap_hash
     swap_payment = None
-    prepays: list = []
-    attempts = FIND_PAYMENTS_ATTEMPTS if match_prepay else 1
+    prepay = None
+    seen: tuple | None = None
+    destinations: dict[str, str] = {}
+    attempts = FIND_PAYMENTS_ATTEMPTS if prepay_after is not None else 1
     for attempt in range(attempts):
         if attempt:
             await asyncio.sleep(FIND_PAYMENTS_INTERVAL)
         try:
             payments = await _list_new_payments(since)
+            swap_payment = next(
+                (p for p in payments if p.payment_hash == swap.swap_hash), None
+            )
+            if prepay_after is None:
+                break
+            matches = await _matching_prepays(
+                swap, payments, prepay_after, destinations
+            )
         except (LitdError, LitdUnreachableError) as exc:
             logger.warning(f"Loop Out {swap.id}: could not list payments: {exc}")
+            seen = None
             continue
-        swap_payment = next(
-            (p for p in payments if p.payment_hash == swap.swap_hash), None
-        )
-        if match_prepay:
-            prepays = [p for p in payments if await _is_prepay_candidate(swap, p)]
-        if swap_payment and len(prepays) == 1:
+        # loopd sends the prepay just after the swap payment, so a lone match
+        # may be another swap's prepay that came first. Only take it once a
+        # second listing, made after the swap payment showed up, still finds
+        # just that one: by then loopd's prepay is in lnd too.
+        found = tuple(p.payment_hash for p in matches) if swap_payment else None
+        if found and len(found) == 1 and found == seen:
+            prepay = matches[0]
             break
+        seen = found
 
     if not swap_payment:
         # Try again on the next background sync; the placeholder stays.
@@ -430,12 +503,12 @@ async def _record_payments(swap: LoopSwap, since: int, match_prepay: bool) -> No
     # Record the prepay first: until the placeholder shrinks into the swap
     # payment, the wallet is reserved twice over, never too little.
     if not swap.prepay_checking_id:
-        if len(prepays) != 1:
+        if prepay_after is not None and not prepay:
             logger.warning(
-                f"Loop Out {swap.id}: {len(prepays)} prepay candidates, "
-                "settling the prepay from Loop's swap costs instead"
+                f"Loop Out {swap.id}: prepay not found unambiguously in lnd, "
+                "recording a stand-in that's settled once the swap is final"
             )
-        await _record_prepay(swap, prepays[0] if len(prepays) == 1 else None)
+        await _record_prepay(swap, prepay)
 
     placeholder.bolt11 = swap_payment.payment_request
     placeholder.expiry = _expiry(swap_payment.payment_request)
@@ -498,7 +571,7 @@ async def _sync_swap(swap: LoopSwap) -> None:
     assert swap.swap_hash
 
     if not swap.payments_recorded:
-        await _record_payments(swap, _created_since(swap), match_prepay=False)
+        await _record_payments(swap, _created_since(swap), prepay_after=None)
 
     status = await litd_call(
         SWAP_INFO, SWAP_INFO.request(id=bytes.fromhex(swap.swap_hash))
@@ -607,7 +680,7 @@ async def _resolve_unknown(swap: LoopSwap) -> None:
         swap.failure_reason = None
         await update_swap(swap)
         # Other swaps may have started since, so don't guess the prepay.
-        await _record_payments(swap, _created_since(swap), match_prepay=False)
+        await _record_payments(swap, _created_since(swap), prepay_after=None)
         return
 
     if time.time() - swap.created_at.timestamp() > UNKNOWN_SWAP_TIMEOUT:
